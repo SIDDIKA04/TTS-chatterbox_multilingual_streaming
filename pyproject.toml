@@ -1,5 +1,5 @@
 [project]
-name = "chatterbox-streaming"
+name = "chatterbox-tts"
 version = "0.1.3"
 description = "Chatterbox Streaming: Open Source TTS and Voice Conversion"
 readme = "README.md"
