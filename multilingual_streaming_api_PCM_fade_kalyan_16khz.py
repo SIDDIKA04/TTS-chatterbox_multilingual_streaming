@@ -50,9 +50,7 @@ os.makedirs(TTS_OUTPUT_DIR, exist_ok=True)
 
 
 AUDIO_PROMPT_PATH = (
-    "/media/vocab/e7c26124-50af-4761-94a7-61983de87073/siddika/"
-    "Chatter_box/chatterbox-streaming-copilot-extend-chatterbox-multilingual-tts/"
-    "audio_prompt/train_hindifem_00002.wav"
+    "./audio_prompt/train_hindifem_00002.wav"
 )
 
 # ----------------------------------------------------
@@ -71,6 +69,22 @@ TARGET_SR = 16000    # Frontend requirement
 #   "jammu": "jammuu",
 #    "carat": "kaeret"
 #}
+ACRONYM_PATH = os.path.join(BASE_DIR, "acronym.json")
+
+with open(ACRONYM_PATH, "r", encoding="utf-8") as f:
+    ACRONYMS = json.load(f)
+
+def expand_acronyms(text: str, lang: str) -> str:
+    for key in sorted(ACRONYMS, key=len, reverse=True):
+        replacement = ACRONYMS[key].get(lang)
+        if not replacement:
+            continue
+
+        pattern = r"\b" + re.escape(key) + r"\b"
+        text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
+
+    return text
+
 
 # =====================================================================
 # LANGUAGE DETECTION
@@ -84,7 +98,7 @@ def detect_language(text):
 # =====================================================================
 # CHUNK SMOOTHING
 # =====================================================================
-def smooth_chunk(chunk, fade_samples=32):
+'''def smooth_chunk(chunk, fade_samples=32):
     x = chunk.squeeze().cpu().numpy()
     N = len(x)
     if N < fade_samples * 2:
@@ -94,10 +108,41 @@ def smooth_chunk(chunk, fade_samples=32):
     x[:fade_samples] *= fade
     x[-fade_samples:] *= fade[::-1]
 
+    return torch.from_numpy(x).unsqueeze(0).to(chunk.device)'''
+#=========================================================================
+def smooth_chunk(chunk, fade_samples=32):
+    """
+    Smooths chunk boundaries.
+    - Fade-in if possible
+    - ALWAYS fade-out (even for very short chunks)
+    """
+    x = chunk.squeeze().cpu().numpy()
+    N = len(x)
+
+    if N == 0:
+        return chunk
+    # ---- Fade-out (ALWAYS) ----
+    fade_out_len = min(fade_samples, N)
+    fade_out = np.linspace(1.0, 0.0, fade_out_len)
+    x[-fade_out_len:] *= fade_out
+   
+    # ---- Fade-in (only if enough samples) ----
+    if N >= fade_samples * 2:
+        fade_in = np.linspace(0.0, 1.0, fade_samples)
+        x[:fade_samples] *= fade_in
+    
+    
+
+
     return torch.from_numpy(x).unsqueeze(0).to(chunk.device)
 
+
+
+
+
+
 # =====================================================================
-# PCM CONVERSION WITH DOWNSAMPLING (24k → 8k)
+# PCM CONVERSION WITH DOWNSAMPLING (24k → 16k)
 # =====================================================================
 def to_pcm_bytes_8k(audio_chunk: torch.Tensor) -> bytes:
     """
@@ -109,17 +154,20 @@ def to_pcm_bytes_8k(audio_chunk: torch.Tensor) -> bytes:
         audio_chunk = audio_chunk.unsqueeze(0)
 
     # ---- Resample ----
-    audio_8k = F.resample(
-        audio_chunk,
-        orig_freq=SOURCE_SR,
-        new_freq=TARGET_SR
-    )
+    #audio_8k = F.resample(
+        #audio_chunk,
+        #orig_freq=SOURCE_SR,
+        #new_freq=TARGET_SR
+    #)
 
     # ---- Clamp + int16 ----
-    audio_8k = torch.clamp(audio_8k, -1.0, 1.0)
-    audio_8k = (audio_8k * 32767).to(torch.int16)
+    #audio_ = torch.clamp(audio_8k, -1.0, 1.0)
+    #audio_8k = (audio_8k * 32767).to(torch.int16)
+    
+    audio_chunk = torch.clamp(audio_chunk, -1.0, 1.0)
+    audio_chunk = (audio_chunk * 32767).to(torch.int16)
 
-    return audio_8k.squeeze(0).cpu().numpy().tobytes()
+    return audio_chunk.squeeze(0).cpu().numpy().tobytes()
 
 # =====================================================================
 # FULL NORMALIZER (Hindi + Indian-English)
@@ -229,6 +277,8 @@ def safe_num2words(num):
 # ----------------------------------------------------
 def normalize_text(text: str, lang: str):
     text = text.replace(",", "")
+    
+    text = expand_acronyms(text, lang)
 
     if lang == "hi":
         text = re.sub(r"(₹|Rs\.?)\s*(\d+)",
@@ -238,6 +288,8 @@ def normalize_text(text: str, lang: str):
                       lambda m: safe_num2words(int(m.group())),
                       text)
         return text
+        
+    
 
     text = re.sub(r"(₹|Rs\.?)\s*(\d+)",
                   lambda m: num_to_indian_english(int(m.group(2))) + " rupees",
@@ -252,7 +304,8 @@ def normalize_text(text: str, lang: str):
     return re.sub(r"\s+", " ", text).strip()
 
 # =====================================================================
-# STREAMING API
+# STREAMING API thanks
+
 # =====================================================================
 @app.post("/synthesize")
 async def synthesize(request: Request):
@@ -272,7 +325,28 @@ async def synthesize(request: Request):
         print("INPUT:", text)
         print("NORM :", norm_text)
         print("========================\n")
-
+        '''
+        async def stream_audio():
+            prev_chunk = None
+            for chunk, _ in tts_model.generate_stream(
+                text=norm_text,
+                language_id=lang,
+                audio_prompt_path=AUDIO_PROMPT_PATH,
+                exaggeration=0.5,
+                temperature=0.8,
+                cfg_weight=0.5,
+                chunk_size=20):
+                
+                chunk = smooth_chunk(chunk)
+                
+                #added_to_save
+                pcm_bytes = to_pcm_bytes_8k(chunk)
+                pcm_buffer.extend(pcm_bytes)
+                #===========================
+                #yield to_pcm_bytes_8k(chunk)         
+                yield pcm_bytes
+            '''
+        ###
         async def stream_audio():
             for chunk, _ in tts_model.generate_stream(
                 text=norm_text,
@@ -281,15 +355,13 @@ async def synthesize(request: Request):
                 exaggeration=0.5,
                 temperature=0.8,
                 cfg_weight=0.5,
-                chunk_size=25
-            ):
+                chunk_size=20):
                 chunk = smooth_chunk(chunk)
-                #added_to_save
+
                 pcm_bytes = to_pcm_bytes_8k(chunk)
                 pcm_buffer.extend(pcm_bytes)
-                #===========================
-                #yield to_pcm_bytes_8k(chunk)
                 yield pcm_bytes
+
             ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             filename = f"tts_{lang}_{ts}.wav"
             filepath = os.path.join(TTS_OUTPUT_DIR, filename)
@@ -297,8 +369,14 @@ async def synthesize(request: Request):
             with wave.open(filepath, "wb") as wf:
                 wf.setnchannels(1)
                 wf.setsampwidth(2)        # PCM16
-                wf.setframerate(TARGET_SR)
+                wf.setframerate(24000)
                 wf.writeframes(pcm_buffer)
+            text_filename = f"tts_{lang}_{ts}.txt"
+            text_filepath = os.path.join(TTS_OUTPUT_DIR, text_filename)
+
+            with open(text_filepath, "w", encoding="utf-8") as tf:
+                tf.write(norm_text)
+                tf.write(str(len(pcm_bytes)))
 
             print(f"💾 TTS saved to: {filepath}")
                 
